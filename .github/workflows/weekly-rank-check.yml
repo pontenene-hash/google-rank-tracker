@@ -1,4 +1,4 @@
-name: Weekly Google Rank Check
+name: Monthly Google Rank Check
 
 on:
   schedule:
