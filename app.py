@@ -36,7 +36,7 @@ CONFIG_PATH = APP_DIR / "rank_config.json"
 SERPER_SEARCH_ENDPOINT = "https://google.serper.dev/search"
 SERPER_MAPS_ENDPOINT = "https://google.serper.dev/maps"
 HISTORY_COLUMNS = ["checked_at", "target_url", "keyword", "rank", "matched_url", "provider"]
-APP_VERSION = "2026.10.10-gbp-cid-fix-v3"
+APP_VERSION = "2026.12.07-serper-error-v4"
 
 DEFAULT_CONFIG = {
     "sites": [
@@ -299,14 +299,44 @@ def is_web_match(result_url: str, target_url: str, match_mode: str) -> bool:
     return result == target
 
 
-def serper_web_rank(keyword: str, target_url: str, api_key: str, match_mode: str) -> tuple[int | None, str | None]:
-    headers = {"X-API-KEY": api_key, "Content-Type": "application/json"}
-    payload = {"q": keyword, "gl": "jp", "hl": "ja", "num": 100}
-    response = requests.post(SERPER_SEARCH_ENDPOINT, headers=headers, json=payload, timeout=30)
-    response.raise_for_status()
-    data = response.json()
+class SerperAPIError(RuntimeError):
+    """Serper API側のエラー。原因を画面へ表示して連続送信を止める。"""
+
+
+def serper_request(endpoint: str, payload: dict, api_key: str) -> dict:
+    response = requests.post(
+        endpoint,
+        headers={"X-API-KEY": api_key, "Content-Type": "application/json"},
+        json=payload,
+        timeout=30,
+    )
+    try:
+        data = response.json()
+    except ValueError:
+        data = {}
+
+    if not response.ok:
+        detail = str(
+            data.get("message")
+            or data.get("error")
+            or response.text[:500]
+            or "詳細情報なし"
+        )
+        if response.status_code == 400 and "credit" in detail.casefold():
+            detail += "（Serperの検索クレジット残高を確認してください）"
+        raise SerperAPIError(f"Serper API {response.status_code}: {detail}")
+
     if data.get("message"):
-        raise RuntimeError(data["message"])
+        raise SerperAPIError(f"Serper API: {data['message']}")
+    return data
+
+
+def serper_web_rank(keyword: str, target_url: str, api_key: str, match_mode: str) -> tuple[int | None, str | None]:
+    data = serper_request(
+        SERPER_SEARCH_ENDPOINT,
+        {"q": keyword, "gl": "jp", "hl": "ja", "num": 100},
+        api_key,
+    )
     for fallback_position, item in enumerate(data.get("organic", []), start=1):
         link = item.get("link", "")
         if link and is_web_match(link, target_url, match_mode):
@@ -343,13 +373,11 @@ def serper_gbp_rank(keyword: str, target: str, api_key: str) -> tuple[int | None
     target_cid = normalize_cid(target)
     if not target_cid:
         raise ValueError("GBPのCIDが設定されていません。rank_config.jsonを確認してください。")
-    headers = {"X-API-KEY": api_key, "Content-Type": "application/json"}
-    payload = {"q": keyword, "gl": "jp", "hl": "ja", "num": 100}
-    response = requests.post(SERPER_MAPS_ENDPOINT, headers=headers, json=payload, timeout=30)
-    response.raise_for_status()
-    data = response.json()
-    if data.get("message"):
-        raise RuntimeError(data["message"])
+    data = serper_request(
+        SERPER_MAPS_ENDPOINT,
+        {"q": keyword, "gl": "jp", "hl": "ja", "num": 100},
+        api_key,
+    )
     places = data.get("places") or data.get("localResults") or []
     for fallback_position, item in enumerate(places, start=1):
         cid_candidates = (
@@ -595,6 +623,10 @@ def run_measurement(target: str, keywords: list[str], target_type: str, api_key:
             else:
                 rank, matched = serper_web_rank(keyword, target, api_key, match_mode)
             save_result(target, keyword, rank, matched, provider)
+        except SerperAPIError as exc:
+            errors.append(f"{keyword}: {exc}")
+            progress.progress(index / len(keywords), text="APIエラーのため計測を停止しました。")
+            break
         except Exception as exc:
             errors.append(f"{keyword}: {exc}")
         progress.progress(index / len(keywords), text=f"{index}/{len(keywords)}件を計測中：{keyword}")
